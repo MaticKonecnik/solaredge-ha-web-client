@@ -43,6 +43,9 @@
       "power": {
         "name": "Power"
       },
+      "energy_today": {
+        "name": "Energy today"
+      },
       "max_temperature_today": {
         "name": "Max temperature today"
       },
@@ -75,6 +78,14 @@
       },
       "alert_count": {
         "name": "Open alerts"
+      }
+    },
+    "binary_sensor": {
+      "alerts": {
+        "name": "Alerts"
+      },
+      "running": {
+        "name": "Running"
       }
     }
   }
