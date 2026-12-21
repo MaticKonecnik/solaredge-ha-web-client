@@ -14,7 +14,7 @@ In Settings → Devices & services, open an optimizer and enable **Energy today*
 
 ### History checks
 
-The recorder import still uses playback data. If optimizer positions have identical hourly profiles with at least 12 positive hours across two or more days, the integration logs a warning identifying the positions. It leaves the imported values unchanged. Confirm suspicious matches against the portal before using them for comparisons. See [library issue 17](https://github.com/Solarlibs/solaredge-web/issues/17).
+SolarEdge Web 0.5.2 uses per-serial playback for hourly history. This corrects the module-to-optimizer mapping described in issue 17. Older data outside the rolling import window is not backfilled. If optimizer positions have identical hourly profiles with at least 12 positive hours across two or more days, the integration logs a warning identifying the positions. It leaves the imported values unchanged. Confirm suspicious matches against the portal before using them for comparisons. See [library issue 17](https://github.com/Solarlibs/solaredge-web/issues/17).
 
 ## What it provides
 
