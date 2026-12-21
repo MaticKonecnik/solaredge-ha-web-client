@@ -1,11 +1,11 @@
 """Options flow."""
 
 import pytest
-import voluptuous as vol
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.solaredge_ha_web_client.config_flow import vol
 from custom_components.solaredge_ha_web_client.const import (
     CONF_LIVE_INTERVAL,
     DEFAULT_LIVE_INTERVAL_MINUTES,

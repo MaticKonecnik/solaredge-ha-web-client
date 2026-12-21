@@ -189,3 +189,69 @@ async def test_unique_ids_are_stable_and_distinct(hass: HomeAssistant) -> None:
 
     assert len(unique_ids) == len(set(unique_ids))
     assert "SITE-TEST_OPT-TEST-1_power" in unique_ids
+    assert "SITE-TEST_INV-TEST-1_running" in unique_ids
+
+
+async def test_every_sensor_field_publishes_a_value(hass: HomeAssistant) -> None:
+    """A library rename must fail this test, not sit at unknown forever."""
+    entry = await _setup(hass, _client())
+    registry = er.async_get(hass)
+    for suffix in ("module_voltage", "optimizer_voltage", "current", "last_measurement"):
+        rows = [
+            e
+            for e in er.async_entries_for_config_entry(registry, entry.entry_id)
+            if e.unique_id.endswith(suffix)
+        ]
+        assert rows, f"no entity found for {suffix}"
+        registry.async_update_entity(rows[0].entity_id, disabled_by=None)
+    with patch(
+        "custom_components.solaredge_ha_web_client.coordinator.SolarEdgeWeb",
+        return_value=_client(),
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.optimizer_1_1_1_module_voltage").state == "38.5"
+    assert hass.states.get("sensor.optimizer_1_1_1_optimizer_voltage").state == "37.2"
+    assert hass.states.get("sensor.optimizer_1_1_1_current").state == "5.1"
+    assert hass.states.get("sensor.inverter_1_ac_power_cloud").state == "4210.0"
+    last = hass.states.get("sensor.optimizer_1_1_1_last_measurement")
+    assert last is not None
+    assert last.state != STATE_UNKNOWN
+
+
+async def test_daily_totals_are_opt_in_shared_and_isolated(hass: HomeAssistant) -> None:
+    """One failed Wh request must leave live power intact."""
+    totals = AsyncMock(return_value={"OPT-TEST-2": 0.0, "OPT-TEST-1": 123.25})
+    client = _client(async_get_energy_totals=totals)
+    entry = await _setup(hass, client)
+    totals.assert_not_awaited()
+    registry = er.async_get(hass)
+    ids = ["sensor.optimizer_1_1_1_energy_today", "sensor.optimizer_1_1_2_energy_today"]
+    for entity_id in ids:
+        assert registry.async_get(entity_id).disabled_by is er.RegistryEntryDisabler.INTEGRATION
+        registry.async_update_entity(entity_id, disabled_by=None)
+    with patch(
+        "custom_components.solaredge_ha_web_client.coordinator.SolarEdgeWeb",
+        return_value=client,
+    ):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    totals.assert_awaited_once()
+    start, end = totals.await_args.args
+    assert start == end
+    assert str(start.tzinfo) == entry.runtime_data.snapshot.timezone
+    first = hass.states.get(ids[0])
+    assert first.state == "123.25"
+    assert first.attributes["unit_of_measurement"] == "Wh"
+    assert "state_class" not in first.attributes
+    assert float(hass.states.get(ids[1]).state) == 0
+    totals.return_value = {"OPT-TEST-1": 156.0}
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(ids[1]).state == STATE_UNKNOWN
+    totals.side_effect = TimeoutError
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(ids[0]).state == STATE_UNKNOWN
+    assert hass.states.get("sensor.optimizer_1_1_1_power").state == "198.0"
+    assert hass.states.get("binary_sensor.inverter_1_connectivity") is not None
+    assert hass.states.get("binary_sensor.inverter_1_running") is not None

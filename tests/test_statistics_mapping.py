@@ -1,15 +1,21 @@
 """Statistic identifiers, timezone handling and bucketing."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.core import HomeAssistant
 from solaredge_web import EnergyData
 
-from custom_components.solaredge_ha_web_client.models import SiteSnapshot, build_site_snapshot
+from custom_components.solaredge_ha_web_client.models import (
+    InverterInfo,
+    SiteSnapshot,
+    build_site_snapshot,
+)
 from custom_components.solaredge_ha_web_client.statistics import (
     bucket_energy,
+    duplicate_profiles,
+    reference_statistic_id,
     resolve_site_timezone,
     statistic_id_for,
 )
@@ -134,3 +140,39 @@ def test_inverters_get_their_own_series() -> None:
     key = statistic_id_for(SITE_ID, "inv", "1")
 
     assert buckets[key][0][1] == 800.0
+
+
+def test_reference_statistic_id_matches_a_bucket_key() -> None:
+    """If these drift, the gate always fires and we never see why."""
+    snapshot = _snapshot()
+    tzinfo = ZoneInfo("Asia/Jerusalem")
+    energy = [EnergyData(start_time=datetime(2026, 9, 4, 8, 0), values={"OPT-TEST-1": 1.0})]
+    reference = reference_statistic_id(snapshot)
+    assert reference is not None
+    assert reference in bucket_energy(energy, snapshot, tzinfo)
+
+
+def test_reference_statistic_id_uses_inverter_when_no_optimizers() -> None:
+    snapshot = SiteSnapshot(
+        site_id=SITE_ID,
+        peak_power_kwp=11.7,
+        timezone="Asia/Jerusalem",
+        has_meter=False,
+        has_storage=False,
+        inverters=(InverterInfo(serial="INV-TEST-1", display_name="Inverter 1"),),
+        optimizers=(),
+    )
+    assert reference_statistic_id(snapshot) == statistic_id_for(SITE_ID, "inv", "1")
+
+
+def test_duplicate_profiles_require_multi_day_generation() -> None:
+    snapshot = _snapshot()
+    ids = [statistic_id_for(SITE_ID, "opt", opt.display_name) for opt in snapshot.optimizers]
+    start = datetime(2026, 6, 1)
+    rows = [(start + timedelta(hours=h), float(h % 24)) for h in range(188)]
+    assert duplicate_profiles(dict.fromkeys(ids, rows), snapshot) == [["1.1.1", "1.1.2"]]
+    assert duplicate_profiles(dict.fromkeys(ids, rows[:24]), snapshot) == []
+    dark = [(t, 0.0) for t, _ in rows]
+    assert duplicate_profiles(dict.fromkeys(ids, dark), snapshot) == []
+    changed = [*rows[:-1], (rows[-1][0], 91.25)]
+    assert duplicate_profiles({ids[0]: rows, ids[1]: changed}, snapshot) == []
