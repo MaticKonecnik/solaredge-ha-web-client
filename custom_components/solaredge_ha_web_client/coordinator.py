@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -30,10 +31,11 @@ from .const import (
     LOGGER,
     MAX_CONSECUTIVE_FAILURES,
     REQUEST_SPACING_SECONDS,
+    STATISTICS_FETCH_TIMEOUT,
     STATISTICS_INTERVAL,
 )
 from .models import LiveData, SiteSnapshot, build_site_snapshot
-from .statistics import async_import_energy, statistic_id_for
+from .statistics import async_import_energy, reference_statistic_id
 
 type SolarEdgeWebConfigEntry = ConfigEntry[SolarEdgeWebCoordinator]
 
@@ -144,6 +146,8 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
         self._snapshot: SiteSnapshot | None = None
         self._consecutive_failures = 0
         self._last_statistics_attempt: datetime | None = None
+        self._recorder_skip_logged = False
+        self._section_failures: dict[str, int] = {}
 
     @property
     def consecutive_failures(self) -> int:
@@ -213,8 +217,41 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
             )
 
         self._consecutive_failures = 0
-        await self._async_maybe_import_statistics()
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self._async_statistics_background(),
+            f"{DOMAIN}_{self.site_id}_energy_import",
+        )
         return live
+
+    async def _async_statistics_background(self) -> None:
+        """Run the energy import without leaking task exceptions to HA."""
+        try:
+            await self._async_maybe_import_statistics()
+        except ValueError:
+            LOGGER.exception("Energy statistics import hit a caller bug")
+
+    def _daily_requested(self) -> bool:
+        """Check registered sensors before the initial coordinator refresh too."""
+        registry = er.async_get(self.hass)
+        return any(
+            row.domain == "sensor"
+            and row.unique_id.endswith("_energy_today")
+            and row.disabled_by is None
+            for row in er.async_entries_for_config_entry(registry, self.config_entry.entry_id)
+        )
+
+    async def _async_energy_today(self) -> dict[str, float]:
+        """Get all measured totals in one request on the site's calendar."""
+        zone = await dt_util.async_get_time_zone(self.snapshot.timezone)
+        if zone is None:
+            return {}
+        today = dt_util.utcnow().astimezone(zone)
+        async with asyncio.timeout(30):
+            totals = await self.client.async_get_energy_totals(today, today)
+        if dt_util.utcnow().astimezone(zone).date() != today.date():
+            return {}
+        return totals
 
     async def _async_fetch_live(self) -> LiveData:
         """Fetch each live endpoint in turn, recording what succeeded."""
@@ -231,17 +268,33 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
             ("inverters", "inverter data", self.client.async_get_inverter_data),
             ("live_power", "live power", self.client.async_get_live_power),
             ("alerts", "alerts", self.client.async_get_alerts),
+            ("energy_today", "daily energy", self._async_energy_today),
         ):
+            if key == "energy_today" and not self._daily_requested():
+                continue
             try:
                 sections[key] = await call()
                 flags[key] = True
+                previous = self._section_failures.get(key, 0)
+                self._section_failures[key] = 0
+                if previous >= MAX_CONSECUTIVE_FAILURES:
+                    LOGGER.warning(
+                        "Section %s recovered after %s consecutive failures", key, previous
+                    )
             except ConfigEntryAuthFailed:
                 raise
             except Exception as err:
                 mapped = map_client_error(err, endpoint)
                 if isinstance(mapped, ConfigEntryAuthFailed):
                     raise mapped from err
-                LOGGER.debug("Section %s failed: %s", key, mapped)
+                count = self._section_failures.get(key, 0) + 1
+                self._section_failures[key] = count
+                if count == MAX_CONSECUTIVE_FAILURES:
+                    LOGGER.warning(
+                        "Section %s failed %s consecutive cycles: %s", key, count, mapped
+                    )
+                else:
+                    LOGGER.debug("Section %s failed: %s", key, mapped)
                 flags[key] = False
             await asyncio.sleep(REQUEST_SPACING_SECONDS)
 
@@ -258,6 +311,7 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
             inverters_ok=flags.get("inverters", False),
             live_power_ok=flags.get("live_power", False),
             alerts_ok=flags.get("alerts", False),
+            energy_today_wh=sections.get("energy_today") or {},
         )
 
     async def _async_maybe_import_statistics(self) -> None:
@@ -268,14 +322,23 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
         take the live sensors down with it. A credential rejection is the one
         exception — that is not specific to statistics and the user has to act.
         """
+        if "recorder" not in self.hass.config.components:
+            if not self._recorder_skip_logged:
+                LOGGER.debug("Recorder is not loaded; skipping energy import")
+                self._recorder_skip_logged = True
+            return
+
         attempted = False
         try:
-            if not await self._async_statistics_are_due():
+            due, _ = await self._async_statistics_are_due()
+            if not due:
                 return
 
             LOGGER.debug("Importing energy statistics for site %s", self.site_id)
             attempted = True
-            energy_data = await self.client.async_get_energy_data()
+            # Compare full playback windows, including multiple production days.
+            async with asyncio.timeout(STATISTICS_FETCH_TIMEOUT.total_seconds()):
+                energy_data = await self.client.async_get_energy_data()
             self._last_statistics_attempt = dt_util.utcnow()
             await async_import_energy(
                 self.hass,
@@ -284,45 +347,46 @@ class SolarEdgeWebCoordinator(DataUpdateCoordinator[LiveData]):
                 energy_data,
             )
         except ConfigEntryAuthFailed:
-            raise
+            self.config_entry.async_start_reauth(self.hass)
+            return
         except ValueError:
             # Library ValueError is a caller bug, not a soft statistics failure.
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001
             mapped = map_client_error(err, "energy data")
             if isinstance(mapped, ConfigEntryAuthFailed):
-                raise mapped from err
+                self.config_entry.async_start_reauth(self.hass)
+                return
             if attempted:
                 self._last_statistics_attempt = dt_util.utcnow()
             LOGGER.warning("Energy statistics import failed: %s", mapped)
 
-    async def _async_statistics_are_due(self) -> bool:
+    async def _async_statistics_are_due(self) -> tuple[bool, datetime | None]:
         """Whether enough time has passed since the newest stored statistic.
 
         Elapsed time from the recorder rather than a cycle counter: the
         recorder already knows when we last wrote, so no state needs
         persisting, and the gate stays correct across restarts and at any poll
         interval.
+
+        Returns ``(due, newest)``. ``newest`` is the recorder hour when due
+        when history already exists.
         """
-        reference = (
-            statistic_id_for(self.site_id, "opt", self.snapshot.optimizers[0].display_name)
-            if self.snapshot.optimizers
-            else None
-        )
+        reference = reference_statistic_id(self.snapshot)
         if reference is None:
-            return False
+            return False, None
 
         now = dt_util.utcnow()
         if (
             self._last_statistics_attempt is not None
             and now - self._last_statistics_attempt < STATISTICS_INTERVAL
         ):
-            return False
+            return False, None
 
         newest = await _async_newest_statistic_time(self.hass, reference)
         if newest is None:
-            return True
-        return now - newest >= STATISTICS_INTERVAL
+            return True, None
+        return now - newest >= STATISTICS_INTERVAL, newest
 
 
 async def _async_newest_statistic_time(hass: HomeAssistant, statistic_id: str) -> datetime | None:

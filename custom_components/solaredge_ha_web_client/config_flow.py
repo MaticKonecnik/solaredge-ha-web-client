@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
@@ -20,6 +19,11 @@ from .const import (
     MIN_LIVE_INTERVAL_MINUTES,
 )
 from .coordinator import async_validate_login
+
+try:
+    import probatio as vol
+except ImportError:  # Home Assistant 2026.9
+    import voluptuous as vol  # type: ignore[no-redef]
 
 STEP_USER_SCHEMA = vol.Schema(
     {

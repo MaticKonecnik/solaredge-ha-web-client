@@ -83,6 +83,7 @@ class LiveData:
     inverters_ok: bool = False
     live_power_ok: bool = False
     alerts_ok: bool = False
+    energy_today_wh: dict[str, float] = field(default_factory=dict)
 
     @property
     def any_ok(self) -> bool:

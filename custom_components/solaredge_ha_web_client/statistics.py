@@ -23,11 +23,24 @@ from homeassistant.util import slugify
 from homeassistant.util.unit_conversion import EnergyConverter
 
 from .const import DOMAIN, LOGGER
+from .models import SiteSnapshot
 
 if TYPE_CHECKING:
     from solaredge_web import EnergyData
 
-    from .models import SiteSnapshot
+
+def reference_statistic_id(snapshot: SiteSnapshot) -> str | None:
+    """Statistic ID used to decide whether an energy import is due.
+
+    Prefer an optimizer series; inverter-only sites still have history.
+    """
+    if snapshot.optimizers:
+        return statistic_id_for(snapshot.site_id, "opt", snapshot.optimizers[0].display_name)
+    if snapshot.inverters:
+        token = str(snapshot.inverters[0].display_name).rsplit(" ", 1)[-1]
+        return statistic_id_for(snapshot.site_id, "inv", token)
+    LOGGER.debug("No equipment to key energy statistics on; skipping import")
+    return None
 
 
 def statistic_id_for(site_id: str, kind: str, display_name: str) -> str:
@@ -101,6 +114,28 @@ def bucket_energy(
     return buckets
 
 
+MIN_POSITIVE_HOURS = 12
+MIN_PRODUCTION_DAYS = 2
+
+
+def duplicate_profiles(
+    buckets: dict[str, list[tuple[datetime, float]]], snapshot: SiteSnapshot
+) -> list[list[str]]:
+    """Group identical multi-day optimizer traces without changing any samples."""
+    groups: dict[tuple[tuple[datetime, float], ...], list[str]] = {}
+    for opt in snapshot.optimizers:
+        key = statistic_id_for(snapshot.site_id, "opt", opt.display_name)
+        rows = buckets.get(key, [])
+        positive = {stamp for stamp, wh in rows if wh > 0}
+        if (
+            len(positive) < MIN_POSITIVE_HOURS
+            or len({t.date() for t in positive}) < MIN_PRODUCTION_DAYS
+        ):
+            continue
+        groups.setdefault(tuple(rows), []).append(opt.display_name)
+    return [names for names in groups.values() if len(names) > 1]
+
+
 async def async_import_energy(
     hass: HomeAssistant,
     snapshot: SiteSnapshot,
@@ -123,6 +158,12 @@ async def async_import_energy(
     if not buckets:
         return 0
 
+    for positions in duplicate_profiles(buckets, snapshot):
+        LOGGER.warning(
+            "Identical multi-day hourly energy at optimizer positions %s. "
+            "Verify against the portal. Importing unchanged",
+            ", ".join(positions),
+        )
     window_start = min(rows[0][0] for rows in buckets.values() if rows)
     baselines = await _async_get_baselines(hass, set(buckets), window_start)
 
